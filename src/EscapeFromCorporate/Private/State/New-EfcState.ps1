@@ -1,12 +1,14 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Bootstraps a fresh efc state object conforming to schemaVersion 1.0.0.
+    Bootstraps a fresh efc state object conforming to schemaVersion 1.2.0.
 
 .DESCRIPTION
-    Produces the canonical state skeleton (Phase 1 schema) with computed source/
-    destination signatures and a new jobId. Metrics are zeroed; the pre-flight
-    engine later fills totalFilesExpected/totalBytesExpected.
+    Produces the canonical state skeleton with computed source/destination signatures
+    and a new jobId. Metrics are zeroed; the pre-flight engine later fills
+    totalFilesExpected/totalBytesExpected. Schema 1.2.0 adds the 'options' block (the
+    switches the job was started with), so a resume repeats them instead of silently
+    dropping -Restartable, -SampleHashCount or -AllowSameDrive.
 
 .NOTES
     Author  : Yorga Babuscan <yorgabr@gmail.com>
@@ -28,7 +30,7 @@ function New-EfcState {
     $nowUtc    = [datetime]::UtcNow.ToString('o')
 
     return [pscustomobject]@{
-        schemaVersion = '1.1.0'
+        schemaVersion = '1.2.0'
         jobId         = [guid]::NewGuid().ToString()
         createdUtc    = $nowUtc
         updatedUtc    = $nowUtc
@@ -61,7 +63,7 @@ function New-EfcState {
         logPointer = [pscustomobject]@{
             logByteOffset       = [long]0
             lastConsumedLineHash = $null
-            encoding            = 'UTF8'
+            encoding            = 'UTF-16LE'
             partialLineBuffer   = ''
         }
 
@@ -84,6 +86,12 @@ function New-EfcState {
             pauseRequestedUtc = $null
             resumeCount       = 0
             abortRequested    = $false
+        }
+
+        options = [pscustomobject]@{
+            restartable     = $false
+            sampleHashCount = 0
+            allowSameDrive  = $false
         }
 
         resumption = [pscustomobject]@{

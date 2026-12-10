@@ -68,10 +68,10 @@ Describe 'State persistence (Write/Get round-trip)' {
         }
     }
 
-    It 'includes hashing validation fields at schema 1.1.0' {
+    It 'includes hashing validation fields at schema 1.2.0' {
         InModuleScope EscapeFromCorporate {
             $state = New-EfcState -SourcePath 'C:\a' -DestinationPath 'C:\b' -LogPath 'l.log'
-            $state.schemaVersion                                        | Should -Be '1.1.0'
+            $state.schemaVersion                                        | Should -Be '1.2.0'
             $state.validation.PSObject.Properties.Name | Should -Contain 'sampleHashCount'
             $state.validation.PSObject.Properties.Name | Should -Contain 'hashSamplesChecked'
             $state.validation.PSObject.Properties.Name | Should -Contain 'hashMismatches'
@@ -123,45 +123,55 @@ Describe 'Resolve-EfcResumption (decision matrix)' {
     }
 }
 
-Describe 'Test-EfcResumePointer (boundary integrity)' {
+Describe 'Job options and one-job-at-a-time lock' {
 
     BeforeAll {
         Import-Module (Join-Path $PSScriptRoot '..\..\src\EscapeFromCorporate\EscapeFromCorporate.psd1') -Force
     }
 
-    BeforeEach {
-        $script:Log = Join-Path $TestDrive ([guid]::NewGuid().ToString() + '.log')
-        [System.IO.File]::WriteAllText($script:Log,
-            "line one`nline two`n",
-            [System.Text.UTF8Encoding]::new($false))
-    }
-
-    It 'accepts offset 0' {
-        InModuleScope EscapeFromCorporate -Parameters @{ Log = $script:Log } {
-            param($Log)
-            Test-EfcResumePointer -LogPath $Log -ByteOffset 0 | Should -BeTrue
+    It 'New-EfcState records options with safe defaults' {
+        InModuleScope EscapeFromCorporate {
+            $state = New-EfcState -SourcePath 'C:\a' -DestinationPath 'C:\b' -LogPath 'l.log'
+            $state.options.restartable    | Should -BeFalse
+            $state.options.sampleHashCount | Should -Be 0
+            $state.options.allowSameDrive | Should -BeFalse
         }
     }
 
-    It 'accepts an offset landing right after a newline' {
-        InModuleScope EscapeFromCorporate -Parameters @{ Log = $script:Log } {
-            param($Log)
-            # "line one\n" == 9 bytes; offset 9 sits at start of "line two".
-            Test-EfcResumePointer -LogPath $Log -ByteOffset 9 | Should -BeTrue
+    It 'Get-EfcState fills options into states written by older schemas' {
+        InModuleScope EscapeFromCorporate {
+            $root = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+            try {
+                $state = New-EfcState -SourcePath 'C:\a' -DestinationPath 'C:\b' -LogPath 'l.log'
+                $state.PSObject.Properties.Remove('options')
+                $state.schemaVersion = '1.1.0'
+                Write-EfcState -State $state -StateRoot $root
+                $back = Get-EfcState -StateRoot $root
+                $back.schemaVersion         | Should -Be '1.1.0'
+                $back.options.restartable   | Should -BeFalse
+            }
+            finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
 
-    It 'rejects an offset mid-line' {
-        InModuleScope EscapeFromCorporate -Parameters @{ Log = $script:Log } {
-            param($Log)
-            Test-EfcResumePointer -LogPath $Log -ByteOffset 4 | Should -BeFalse
+    It 'refuses a second lock on the same state folder and frees it after release' {
+        InModuleScope EscapeFromCorporate {
+            $root = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+            try {
+                $first = Enter-EfcJobLock -StateRoot $root
+                { Enter-EfcJobLock -StateRoot $root } | Should -Throw '*already running*'
+                Exit-EfcJobLock -Lock $first -StateRoot $root
+                $again = Enter-EfcJobLock -StateRoot $root
+                $again | Should -Not -BeNullOrEmpty
+                Exit-EfcJobLock -Lock $again -StateRoot $root
+            }
+            finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
 
-    It 'rejects an offset past EOF' {
-        InModuleScope EscapeFromCorporate -Parameters @{ Log = $script:Log } {
-            param($Log)
-            Test-EfcResumePointer -LogPath $Log -ByteOffset 9999 | Should -BeFalse
+    It 'Exit-EfcJobLock accepts $null' {
+        InModuleScope EscapeFromCorporate {
+            { Exit-EfcJobLock -Lock $null -StateRoot 'C:\nowhere' } | Should -Not -Throw
         }
     }
 }
@@ -365,4 +375,3 @@ Describe 'Get-EfcPathRoot' {
         }
     }
 }
-

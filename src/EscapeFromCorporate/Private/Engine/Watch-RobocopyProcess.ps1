@@ -96,12 +96,14 @@ function Watch-RobocopyProcess {
                     $State.metrics.bytesPerSecond = [long]($runBytes / $active)
                 }
                 if ($State.metrics.totalBytesExpected -gt 0) {
-                    $State.metrics.percentComplete =
-                        [double]($State.metrics.bytesCopied / $State.metrics.totalBytesExpected * 100)
+                    # A resumed job can re-list a file that was in flight when the previous
+                    # attempt stopped, so the ratio can slightly exceed 1: clamp it.
+                    $State.metrics.percentComplete = [double][Math]::Min(100,
+                        ($State.metrics.bytesCopied / $State.metrics.totalBytesExpected * 100))
 
                     $remaining = $State.metrics.totalBytesExpected - $State.metrics.bytesCopied
                     if ($State.metrics.bytesPerSecond -gt 0) {
-                        $State.metrics.etaSeconds = [long]($remaining / $State.metrics.bytesPerSecond)
+                        $State.metrics.etaSeconds = [long]([Math]::Max(0, $remaining) / $State.metrics.bytesPerSecond)
                     }
                 }
             }

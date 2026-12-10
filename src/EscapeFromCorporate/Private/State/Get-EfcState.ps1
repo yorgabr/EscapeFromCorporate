@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Deserializes the persisted efc job state from LOCALAPPDATA.
@@ -51,6 +51,16 @@ function Get-EfcState {
         if (-not $state.schemaVersion) {
             Write-Warning "State file lacks schemaVersion; treating as invalid."
             return $null
+        }
+
+        # States written before schema 1.2.0 carry no 'options' block: fill in the
+        # defaults so callers can always rely on it.
+        if (-not $state.PSObject.Properties['options']) {
+            $state | Add-Member -NotePropertyName 'options' -NotePropertyValue ([pscustomobject]@{
+                restartable     = $false
+                sampleHashCount = 0
+                allowSameDrive  = $false
+            })
         }
 
         return $state

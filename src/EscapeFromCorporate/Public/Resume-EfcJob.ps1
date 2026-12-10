@@ -50,9 +50,17 @@ function Resume-EfcJob {
         return $state
     }
 
-    Write-Verbose "Resuming job $($state.jobId) from offset $($state.logPointer.logByteOffset)."
+    # Repeat the switches the job was started with (state schema 1.2.0+; older states get
+    # the defaults from Get-EfcState). -AllowSameDrive can be added now but never removed.
+    $options = $state.options
+    $allow   = $AllowSameDrive -or [bool]$options.allowSameDrive
+
+    Write-Verbose "Resuming job $($state.jobId) (attempt $([int]$state.control.resumeCount + 2))."
+    # The caller already asked explicitly to resume: do not prompt a second time.
     return Invoke-EfcJob -Source $state.signatures.source.path `
         -Destination $state.signatures.destination.path -StateRoot $StateRoot `
-        -AllowSameDrive:$AllowSameDrive
+        -Restartable:([bool]$options.restartable) `
+        -SampleHashCount ([int]$options.sampleHashCount) `
+        -AllowSameDrive:$allow `
+        -Confirm:$false
 }
-

@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Removes the persisted efc job state (and optionally its logs).
@@ -40,17 +40,28 @@ function Clear-EfcState {
 
     Set-StrictMode -Version Latest
 
-    foreach ($name in 'state.json', 'state.json.tmp', 'state.json.bak') {
-        $p = Join-Path $StateRoot $name
-        if ((Test-Path -LiteralPath $p) -and $PSCmdlet.ShouldProcess($p, 'Remove')) {
-            Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-        }
+    # Deleting state under a running job would make its next checkpoint resurrect it.
+    $lock = $null
+    if (Test-Path -LiteralPath $StateRoot) {
+        $lock = Enter-EfcJobLock -StateRoot $StateRoot
     }
 
-    if ($IncludeLogs) {
-        $logs = Join-Path $StateRoot 'logs'
-        if ((Test-Path -LiteralPath $logs) -and $PSCmdlet.ShouldProcess($logs, 'Remove logs')) {
-            Remove-Item -LiteralPath $logs -Recurse -Force -ErrorAction SilentlyContinue
+    try {
+        foreach ($name in 'state.json', 'state.json.tmp', 'state.json.bak') {
+            $p = Join-Path $StateRoot $name
+            if ((Test-Path -LiteralPath $p) -and $PSCmdlet.ShouldProcess($p, 'Remove')) {
+                Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+            }
         }
+
+        if ($IncludeLogs) {
+            $logs = Join-Path $StateRoot 'logs'
+            if ((Test-Path -LiteralPath $logs) -and $PSCmdlet.ShouldProcess($logs, 'Remove logs')) {
+                Remove-Item -LiteralPath $logs -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    finally {
+        Exit-EfcJobLock -Lock $lock -StateRoot $StateRoot
     }
 }

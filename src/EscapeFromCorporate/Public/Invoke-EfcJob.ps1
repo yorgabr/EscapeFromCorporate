@@ -253,128 +253,171 @@ function Invoke-EfcJob {
             }
         }
 
-        # --- 2. Resumption reconciliation --------------------------------------
-        # Uses the RAW Destination (as typed), not the effective one: this keeps
-        # job identity (combinedKey) and Resume-EfcJob replay stable and
-        # idempotent - the effective destination is re-derived fresh on every
-        # run from (Source, raw Destination), rather than persisting an
-        # already-nested path that would double-nest on the next resume.
-        $existing = Get-EfcState -StateRoot $StateRoot
-        $decision = Resolve-EfcResumption -ExistingState $existing `
-            -SourcePath $Source -DestinationPath $Destination -Force:$Force
+        # --- 1b. One job per state folder -----------------------------------------
+        # efc keeps a single job state; two simultaneous jobs would overwrite each other's
+        # state and log. The OS releases the lock if this process dies, so it never goes stale.
+        $jobLock   = Enter-EfcJobLock -StateRoot $StateRoot
+        $jobObject = $null
+        try {
+            # --- 2. Resumption reconciliation --------------------------------------
+            # Uses the RAW Destination (as typed), not the effective one: this keeps
+            # job identity (combinedKey) and Resume-EfcJob replay stable and
+            # idempotent - the effective destination is re-derived fresh on every
+            # run from (Source, raw Destination), rather than persisting an
+            # already-nested path that would double-nest on the next resume.
+            $existing = Get-EfcState -StateRoot $StateRoot
+            $decision = Resolve-EfcResumption -ExistingState $existing `
+                -SourcePath $Source -DestinationPath $Destination -Force:$Force
 
-        Write-Verbose "Resumption decision: $($decision.Decision) - $($decision.Reason)"
+            Write-Verbose "Resumption decision: $($decision.Decision) - $($decision.Reason)"
 
-        switch ($decision.Decision) {
-            'Conflict' {
-                throw $decision.Reason
-            }
-            'AlreadyCompleted' {
-                Write-Host $decision.Reason -ForegroundColor Green
-                return $existing
-            }
-        }
-
-        # --- 3. Build / rehydrate state ----------------------------------------
-        $isResuming = $decision.Decision -eq 'Resume'
-
-        if ($isResuming) {
-            $state = $existing
-            $state.status = 'Running'
-            $state.control.resumeCount++
-            $state.logPointer.logByteOffset     = $decision.ResumeByteOffset
-            $state.logPointer.partialLineBuffer = $decision.ResumePartialBuffer
-            Write-Host "Resuming interrupted job (offset $($decision.ResumeByteOffset))." -ForegroundColor Yellow
-        }
-        else {
-            $state = New-EfcState -SourcePath $Source -DestinationPath $Destination -LogPath $logPath
-            $state.status = 'Running'
-            $state.metrics.totalFilesExpected = $preflight.TotalFiles
-            $state.metrics.totalBytesExpected = $preflight.TotalBytes
-            $logPath = $state.robocopy.logPath  # honor state's log path on fresh start
-
-            if ($decision.Decision -eq 'DifferentialRestart') {
-                Write-Host 'Note: resuming via robocopy differential. Progress may jump as identical files are skipped.' -ForegroundColor Yellow
-            }
-        }
-
-        $shouldProcessTarget = if ($effectiveDestination -ne $Destination) {
-            "$effectiveDestination (nested under $Destination)"
-        }
-        else {
-            $Destination
-        }
-        if (-not $PSCmdlet.ShouldProcess($shouldProcessTarget, "Copy from $Source")) {
-            return
-        }
-
-        # --- 4. Spawn robocopy in background -----------------------------------
-        $descriptor = Connect-Robocopy `
-            -SourcePath $Source `
-            -DestinationPath $effectiveDestination `
-            -LogPath $state.robocopy.logPath `
-            -Restartable:$Restartable
-
-        $state.robocopy.processId   = $descriptor.ProcessId
-        $state.robocopy.commandLine = $descriptor.CommandLine
-        $state.robocopy.flags       = $descriptor.Flags
-        $state.robocopy.startedUtc  = $descriptor.StartedUtc
-        $state.history += [pscustomobject]@{
-            event = 'ProcessStarted'; timestampUtc = $descriptor.StartedUtc
-            detail = "Robocopy PID $($descriptor.ProcessId)"
-        }
-        Write-EfcState -State $state -StateRoot $StateRoot
-
-        # --- 5. Watch loop (UI + control + checkpoint) -------------------------
-        $final = Watch-RobocopyProcess `
-            -Process $descriptor.Process `
-            -State $state `
-            -StateRoot $StateRoot
-
-        # --- 6. Post-copy validation -------------------------------------------
-        $exitCode = $final.robocopy.exitCode
-        if ($final.status -eq 'Aborted') {
-            # A killed process reports a negative/odd exit code: never let it overwrite
-            # the Aborted status or trigger a validation of a partial copy.
-            Write-Verbose 'Transfer aborted or interrupted; skipping validation.'
-            $final.validation.safeToDeleteSource = $false
-        }
-        elseif ($null -ne $exitCode -and $exitCode -ge 0 -and $exitCode -lt 8) {
-            Write-Verbose "Robocopy exit code indicates success; validating integrity."
-            if ($SampleHashCount -gt 0) {
-                Write-Verbose "Integrity check will sample $SampleHashCount file(s) for SHA256 verification."
+            switch ($decision.Decision) {
+                'Conflict' {
+                    throw $decision.Reason
+                }
+                'AlreadyCompleted' {
+                    Write-Host $decision.Reason -ForegroundColor Green
+                    return $existing
+                }
             }
 
-            $validation = Test-EfcCopyIntegrity `
+            # --- 3. Build / rehydrate state ----------------------------------------
+            $isResuming = $decision.Decision -eq 'Resume'
+
+            if ($isResuming) {
+                $state = $existing
+                $state.status = 'Running'
+                $state.control.resumeCount++
+                $state.control.requestedState = 'Running'
+                $state.control.abortRequested = $false
+
+                # A resume is a NEW robocopy attempt: its own log and a cursor at zero.
+                # Re-using the previous log path would let robocopy truncate that file under
+                # a stale offset, and the reader would miss the start of the new output.
+                $logPath = Join-Path $logDir ('{0}.log' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+                $state.robocopy.logPath             = $logPath
+                $state.robocopy.exitCode            = $null
+                $state.logPointer.logByteOffset     = [long]0
+                $state.logPointer.partialLineBuffer = ''
+
+                # Totals: what earlier attempts already copied + what is still pending now.
+                $state.metrics.totalFilesExpected = [long]$state.metrics.filesCopied + [long]$preflight.TotalFiles
+                $state.metrics.totalBytesExpected = [long]$state.metrics.bytesCopied + [long]$preflight.TotalBytes
+
+                # Validation belongs to the finished attempt only.
+                $state.validation.performed          = $false
+                $state.validation.mismatchCount      = $null
+                $state.validation.safeToDeleteSource = $false
+
+                Write-Host "Resuming interrupted job (attempt $([int]$state.control.resumeCount + 1))." -ForegroundColor Yellow
+            }
+            else {
+                $state = New-EfcState -SourcePath $Source -DestinationPath $Destination -LogPath $logPath
+                $state.status = 'Running'
+                $state.metrics.totalFilesExpected = $preflight.TotalFiles
+                $state.metrics.totalBytesExpected = $preflight.TotalBytes
+                $logPath = $state.robocopy.logPath  # honor state's log path on fresh start
+            }
+
+            # Record the switches this attempt runs with: Resume-EfcJob repeats them.
+            if (-not $state.PSObject.Properties['options']) {
+                $state | Add-Member -NotePropertyName 'options' -NotePropertyValue ([pscustomobject]@{
+                    restartable = $false; sampleHashCount = 0; allowSameDrive = $false })
+            }
+            $state.options.restartable     = [bool]$Restartable
+            $state.options.sampleHashCount = [int]$SampleHashCount
+            $state.options.allowSameDrive  = [bool]$AllowSameDrive
+
+            $shouldProcessTarget = if ($effectiveDestination -ne $Destination) {
+                "$effectiveDestination (nested under $Destination)"
+            }
+            else {
+                $Destination
+            }
+            if (-not $PSCmdlet.ShouldProcess($shouldProcessTarget, "Copy from $Source")) {
+                return
+            }
+
+            # --- 4. Spawn robocopy in background -----------------------------------
+            $descriptor = Connect-Robocopy `
                 -SourcePath $Source `
                 -DestinationPath $effectiveDestination `
-                -SampleHashCount $SampleHashCount
+                -LogPath $state.robocopy.logPath `
+                -Restartable:$Restartable
 
-            $final.validation.performed         = $true
-            $final.validation.method            = $validation.Method
-            $final.validation.mismatchCount     = $validation.MismatchCount
-            $final.validation.validatedUtc      = [datetime]::UtcNow.ToString('o')
-            $final.validation.safeToDeleteSource = ($validation.MismatchCount -eq 0)
-            $final.status = if ($validation.MismatchCount -eq 0) { 'Completed' } else { 'ValidationFailed' }
+            # Tie the child to this host: if the window is closed or the host dies, Windows
+            # terminates robocopy instead of leaving it copying unattended.
+            $jobObject = New-EfcJobObject
+            if ($null -ne $jobObject -and $descriptor.Process -is [System.Diagnostics.Process]) {
+                if (-not $jobObject.TryAssign($descriptor.Process)) {
+                    Write-Verbose "Could not assign robocopy to the kill-on-close job (Win32 error $($jobObject.LastError))."
+                }
+            }
 
-            # Record traceability of how validation was performed.
-            $final.validation | Add-Member -NotePropertyName 'sampleHashCount' `
-                -NotePropertyValue $SampleHashCount -Force
-            $final.validation | Add-Member -NotePropertyName 'hashSamplesChecked' `
-                -NotePropertyValue $validation.HashSamplesChecked -Force
-            $final.validation | Add-Member -NotePropertyName 'hashMismatches' `
-                -NotePropertyValue $validation.HashMismatches -Force
+            $state.robocopy.processId   = $descriptor.ProcessId
+            $state.robocopy.commandLine = $descriptor.CommandLine
+            $state.robocopy.flags       = $descriptor.Flags
+            $state.robocopy.startedUtc  = $descriptor.StartedUtc
+            $state.history += [pscustomobject]@{
+                event = 'ProcessStarted'; timestampUtc = $descriptor.StartedUtc
+                detail = "Robocopy PID $($descriptor.ProcessId)"
+            }
+            Write-EfcState -State $state -StateRoot $StateRoot
+
+            # --- 5. Watch loop (UI + control + checkpoint) -------------------------
+            $final = Watch-RobocopyProcess `
+                -Process $descriptor.Process `
+                -State $state `
+                -StateRoot $StateRoot
+
+            # --- 6. Post-copy validation -------------------------------------------
+            $exitCode = $final.robocopy.exitCode
+            if ($final.status -eq 'Aborted') {
+                # A killed process reports a negative/odd exit code: never let it overwrite
+                # the Aborted status or trigger a validation of a partial copy.
+                Write-Verbose 'Transfer aborted or interrupted; skipping validation.'
+                $final.validation.safeToDeleteSource = $false
+            }
+            elseif ($null -ne $exitCode -and $exitCode -ge 0 -and $exitCode -lt 8) {
+                Write-Verbose "Robocopy exit code indicates success; validating integrity."
+                if ($SampleHashCount -gt 0) {
+                    Write-Verbose "Integrity check will sample $SampleHashCount file(s) for SHA256 verification."
+                }
+
+                $validation = Test-EfcCopyIntegrity `
+                    -SourcePath $Source `
+                    -DestinationPath $effectiveDestination `
+                    -SampleHashCount $SampleHashCount
+
+                $final.validation.performed         = $true
+                $final.validation.method            = $validation.Method
+                $final.validation.mismatchCount     = $validation.MismatchCount
+                $final.validation.validatedUtc      = [datetime]::UtcNow.ToString('o')
+                $final.validation.safeToDeleteSource = ($validation.MismatchCount -eq 0)
+                $final.status = if ($validation.MismatchCount -eq 0) { 'Completed' } else { 'ValidationFailed' }
+
+                # Record traceability of how validation was performed.
+                $final.validation | Add-Member -NotePropertyName 'sampleHashCount' `
+                    -NotePropertyValue $SampleHashCount -Force
+                $final.validation | Add-Member -NotePropertyName 'hashSamplesChecked' `
+                    -NotePropertyValue $validation.HashSamplesChecked -Force
+                $final.validation | Add-Member -NotePropertyName 'hashMismatches' `
+                    -NotePropertyValue $validation.HashMismatches -Force
+            }
+            else {
+                $final.status = 'Failed'
+            }
+
+            Write-EfcState -State $final -StateRoot $StateRoot
+
+            # --- 7. Final user notification ----------------------------------------
+            Write-EfcSummary -State $final
+
+            return $final
         }
-        else {
-            $final.status = 'Failed'
+        finally {
+            if ($null -ne $jobObject) { $jobObject.Dispose() }
+            Exit-EfcJobLock -Lock $jobLock -StateRoot $StateRoot
         }
-
-        Write-EfcState -State $final -StateRoot $StateRoot
-
-        # --- 7. Final user notification ----------------------------------------
-        Write-EfcSummary -State $final
-
-        return $final
     }
 }
-
