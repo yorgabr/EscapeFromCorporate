@@ -38,6 +38,15 @@
     a destination that turns out to be the source (or inside it) after resolving
     aliases is still refused.
 
+.PARAMETER SkipFreeSpaceCheck
+    With -Enumerate, the destination must have room for the PENDING bytes plus a 1%
+    reserve (already-copied files are not counted, so a resume needs less). An unknown
+    answer (dead share, timeout, no API) only produces a warning. This switch turns the
+    check off.
+
+.PARAMETER FreeSpaceProvider
+    Injectable { param($Dir,$TimeoutMs) -> FreeBytes/TimedOut/Error } for Get-EfcFreeSpace.
+
 .PARAMETER PathResolver
     Injectable resolver for guard 4: { param($Path) -> resolved path }. Defaults to
     Resolve-EfcFinalPath. Enables tests without real aliases.
@@ -47,7 +56,7 @@
     stdout lines. Enables mocking. Signature: { param($Source,$Dest) -> string[] }
 
 .OUTPUTS
-    PSCustomObject: IsValid, Messages, TotalFiles, TotalBytes, TotalDirs.
+    PSCustomObject: IsValid, Messages, Warnings, FreeBytes, TotalFiles, TotalBytes, TotalDirs.
 
 .NOTES
     Author  : Yorga Babuscan <yorgabr@gmail.com>
@@ -61,6 +70,8 @@ function Test-EfcPreflight {
         [Parameter(Mandatory)] [string] $DestinationPath,
         [switch] $Enumerate,
         [switch] $AllowSameDrive,
+        [switch] $SkipFreeSpaceCheck,
+        [scriptblock] $FreeSpaceProvider,
         [scriptblock] $PathResolver,
         [scriptblock] $RobocopyRunner
     )
@@ -68,6 +79,8 @@ function Test-EfcPreflight {
     Set-StrictMode -Version Latest
 
     $messages = [System.Collections.Generic.List[string]]::new()
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $freeBytes = [long]-1
     $isValid  = $true
 
     # --- Guard 0: reject blank/whitespace-only paths ---------------------------
@@ -202,14 +215,37 @@ function Test-EfcPreflight {
         }
 
         $messages.Add("Projection: $totalFiles file(s), $totalBytes byte(s), $totalDirs dir(s).")
+
+        # --- Guard 5: free space on the destination -----------------------------
+        # Only PENDING bytes count (the list pass skips what is already there), plus
+        # a 1% reserve for filesystem overhead and files that grew during the copy.
+        if (-not $SkipFreeSpaceCheck -and $totalBytes -gt 0) {
+            $fsArgs = @{ Path = $DestinationPath }
+            if ($FreeSpaceProvider) { $fsArgs['Provider'] = $FreeSpaceProvider }
+            $space = Get-EfcFreeSpace @fsArgs
+
+            if ($space.Known) {
+                $freeBytes = $space.FreeBytes
+                $needed    = $totalBytes + [long][Math]::Ceiling($totalBytes * 0.01)
+                if ($freeBytes -lt $needed) {
+                    $isValid = $false
+                    $messages.Add(("Not enough free space at '{0}': {1} needed (pending data plus 1% reserve), {2} available. Free up space, choose another destination, or pass -SkipFreeSpaceCheck." -f
+                        $space.QueriedPath, (Format-EfcBytes -Bytes $needed), (Format-EfcBytes -Bytes $freeBytes)))
+                }
+            }
+            else {
+                $warnings.Add("Could not determine free space at '$($space.QueriedPath)' ($($space.Reason)); continuing without the check.")
+            }
+        }
     }
 
     return [pscustomobject]@{
         IsValid    = $isValid
         Messages   = $messages.ToArray()
+        Warnings   = $warnings.ToArray()
+        FreeBytes  = $freeBytes
         TotalFiles = $totalFiles
         TotalBytes = $totalBytes
         TotalDirs  = $totalDirs
     }
 }
-

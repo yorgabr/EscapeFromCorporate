@@ -92,6 +92,8 @@ function New-EfcState {
             restartable     = $false
             sampleHashCount = 0
             allowSameDrive  = $false
+            verify          = 'Quick'
+            skipFreeSpaceCheck = $false
         }
 
         resumption = [pscustomobject]@{

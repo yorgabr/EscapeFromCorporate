@@ -61,6 +61,8 @@ function Resume-EfcJob {
         -Destination $state.signatures.destination.path -StateRoot $StateRoot `
         -Restartable:([bool]$options.restartable) `
         -SampleHashCount ([int]$options.sampleHashCount) `
+        -Verify ([string]$options.verify) `
+        -SkipFreeSpaceCheck:([bool]$options.skipFreeSpaceCheck) `
         -AllowSameDrive:$allow `
         -Confirm:$false
 }

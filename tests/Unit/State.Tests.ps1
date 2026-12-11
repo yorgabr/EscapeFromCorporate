@@ -135,6 +135,8 @@ Describe 'Job options and one-job-at-a-time lock' {
             $state.options.restartable    | Should -BeFalse
             $state.options.sampleHashCount | Should -Be 0
             $state.options.allowSameDrive | Should -BeFalse
+            $state.options.verify         | Should -Be 'Quick'
+            $state.options.skipFreeSpaceCheck | Should -BeFalse
         }
     }
 

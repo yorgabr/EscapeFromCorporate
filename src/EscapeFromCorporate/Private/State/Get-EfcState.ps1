@@ -60,7 +60,16 @@ function Get-EfcState {
                 restartable     = $false
                 sampleHashCount = 0
                 allowSameDrive  = $false
+                verify          = 'Quick'
+                skipFreeSpaceCheck = $false
             })
+        }
+        else {
+            foreach ($d in @{ verify = 'Quick'; skipFreeSpaceCheck = $false }.GetEnumerator()) {
+                if (-not $state.options.PSObject.Properties[$d.Key]) {
+                    $state.options | Add-Member -NotePropertyName $d.Key -NotePropertyValue $d.Value
+                }
+            }
         }
 
         return $state

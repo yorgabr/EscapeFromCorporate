@@ -19,7 +19,10 @@
     code says divergent but no line could be parsed, MismatchCount is still >= 1
     (fail closed): the verdict never depends on the parser recognising anything.
 
-    Optional sampled SHA256 hashing adds content-level assurance.
+    Optional SHA256 hashing adds content-level assurance: a random sample
+    (-SampleHashCount) or EVERY file (-FullHash). Size is compared first (cheap,
+    catches truncation); hashes are streamed by Get-FileHash. A file that cannot be
+    read counts as a mismatch (fail closed), it never aborts the check.
 
 .PARAMETER RobocopyRunner
     Injectable list-pass runner. Signature:
@@ -40,6 +43,7 @@ function Test-EfcCopyIntegrity {
         [Parameter(Mandatory)] [string] $SourcePath,
         [Parameter(Mandatory)] [string] $DestinationPath,
         [ValidateRange(0, 10000)] [int] $SampleHashCount = 0,
+        [switch] $FullHash,
         [scriptblock] $RobocopyRunner
     )
 
@@ -93,16 +97,21 @@ function Test-EfcCopyIntegrity {
     $hashMismatches = 0
     $method         = 'RobocopyExitCode'
 
-    if ($SampleHashCount -gt 0 -and (Test-Path -LiteralPath $SourcePath)) {
-        $method = 'RobocopyExitCode+SampledSHA256'
+    if (($FullHash -or $SampleHashCount -gt 0) -and (Test-Path -LiteralPath $SourcePath)) {
+        $method = if ($FullHash) { 'RobocopyExitCode+FullSHA256' } else { 'RobocopyExitCode+SampledSHA256' }
 
         $sourceBase = (Resolve-Path -LiteralPath $SourcePath).ProviderPath.TrimEnd('\')
         $baseLength = $sourceBase.Length
 
         $allFiles = @(Get-ChildItem -LiteralPath $sourceBase -Recurse -File -ErrorAction SilentlyContinue)
         if ($allFiles.Count -gt 0) {
-            $take        = [Math]::Min($SampleHashCount, $allFiles.Count)
-            $sourceFiles = $allFiles | Get-Random -Count $take
+            if ($FullHash) {
+                $sourceFiles = $allFiles
+            }
+            else {
+                $take        = [Math]::Min($SampleHashCount, $allFiles.Count)
+                $sourceFiles = $allFiles | Get-Random -Count $take
+            }
 
             foreach ($sf in @($sourceFiles)) {
                 if (-not $sf.FullName.StartsWith($sourceBase, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -114,14 +123,22 @@ function Test-EfcCopyIntegrity {
 
                 $samplesChecked++
 
-                if (-not (Test-Path -LiteralPath $destFile)) {
-                    $hashMismatches++
-                    continue
-                }
+                try {
+                    if (-not (Test-Path -LiteralPath $destFile)) { $hashMismatches++; continue }
 
-                $srcHash = (Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA256).Hash
-                $dstHash = (Get-FileHash -LiteralPath $destFile   -Algorithm SHA256).Hash
-                if ($srcHash -ne $dstHash) { $hashMismatches++ }
+                    # Cheap first: a different size can never hash equal.
+                    $dstItem = Get-Item -LiteralPath $destFile -Force
+                    if ($dstItem.Length -ne $sf.Length) { $hashMismatches++; continue }
+
+                    $srcHash = (Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+                    $dstHash = (Get-FileHash -LiteralPath $destFile   -Algorithm SHA256 -ErrorAction Stop).Hash
+                    if ($srcHash -ne $dstHash) { $hashMismatches++ }
+                }
+                catch {
+                    # Unreadable/locked/vanished file: cannot prove equality => mismatch.
+                    Write-Verbose "Hash check failed for '$relative': $($_.Exception.Message)"
+                    $hashMismatches++
+                }
             }
         }
     }

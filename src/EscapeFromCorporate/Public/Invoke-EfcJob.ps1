@@ -69,6 +69,17 @@
     Enables robocopy restartable mode (/Z) for resilient resumption of large files
     over unreliable network links. Slightly slower but far more robust.
 
+.PARAMETER SkipFreeSpaceCheck
+    By default the destination must have room for the pending bytes plus 1% (resumes only
+    count what is still missing). If the free space cannot be determined (dead share,
+    timeout) efc only warns. This switch disables the guard entirely.
+
+.PARAMETER Verify
+    Content verification after the copy. 'Quick' (default): robocopy list pass only.
+    'Sample': SHA256 of random files (SampleHashCount, 100 when not given).
+    'Full': SHA256 of EVERY file at source and destination (slow, strongest).
+    Passing -SampleHashCount with 'Quick' behaves as 'Sample'.
+
 .PARAMETER SampleHashCount
     Number of files to sample for SHA256 content verification during the post-copy
     integrity check. 0 (default) uses robocopy differential list validation only.
@@ -181,6 +192,13 @@ function Invoke-EfcJob {
         [ValidateRange(0, 10000)]
         [int] $SampleHashCount = 0,
 
+        # Skip the destination free-space guard (see .PARAMETER SkipFreeSpaceCheck).
+        [switch] $SkipFreeSpaceCheck,
+
+        # Content verification level: Quick | Sample | Full (see .PARAMETER Verify).
+        [ValidateSet('Quick', 'Sample', 'Full')]
+        [string] $Verify = 'Quick',
+
         [string] $StateRoot = (Join-Path $env:LOCALAPPDATA 'EscapeFromCorporate'),
 
         [Parameter(ParameterSetName = 'Help', Mandatory)]
@@ -224,7 +242,10 @@ function Invoke-EfcJob {
         # Enumeration always runs, independent of -DryRun: see the note on
         # Test-EfcPreflight's -Enumerate parameter for why this matters.
         Write-Verbose 'Running pre-flight checks.'
-        $preflight = Test-EfcPreflight -SourcePath $Source -DestinationPath $effectiveDestination -Enumerate -AllowSameDrive:$AllowSameDrive
+        $preflight = Test-EfcPreflight -SourcePath $Source -DestinationPath $effectiveDestination -Enumerate -AllowSameDrive:$AllowSameDrive -SkipFreeSpaceCheck:$SkipFreeSpaceCheck
+        if ($preflight.PSObject.Properties['Warnings']) {
+            foreach ($w in @($preflight.Warnings)) { Write-Warning $w }
+        }
 
         if (-not $preflight.IsValid) {
             foreach ($m in $preflight.Messages) { Write-Error $m }
@@ -322,10 +343,18 @@ function Invoke-EfcJob {
             # Record the switches this attempt runs with: Resume-EfcJob repeats them.
             if (-not $state.PSObject.Properties['options']) {
                 $state | Add-Member -NotePropertyName 'options' -NotePropertyValue ([pscustomobject]@{
-                    restartable = $false; sampleHashCount = 0; allowSameDrive = $false })
+                    restartable = $false; sampleHashCount = 0; allowSameDrive = $false; verify = 'Quick'; skipFreeSpaceCheck = $false })
+            }
+            if (-not $state.options.PSObject.Properties['verify']) {
+                $state.options | Add-Member -NotePropertyName 'verify' -NotePropertyValue 'Quick'
             }
             $state.options.restartable     = [bool]$Restartable
             $state.options.sampleHashCount = [int]$SampleHashCount
+            $state.options.verify          = $Verify
+            if (-not $state.options.PSObject.Properties['skipFreeSpaceCheck']) {
+                $state.options | Add-Member -NotePropertyName 'skipFreeSpaceCheck' -NotePropertyValue $false
+            }
+            $state.options.skipFreeSpaceCheck = [bool]$SkipFreeSpaceCheck
             $state.options.allowSameDrive  = [bool]$AllowSameDrive
 
             $shouldProcessTarget = if ($effectiveDestination -ne $Destination) {
@@ -380,14 +409,19 @@ function Invoke-EfcJob {
             }
             elseif ($null -ne $exitCode -and $exitCode -ge 0 -and $exitCode -lt 8) {
                 Write-Verbose "Robocopy exit code indicates success; validating integrity."
-                if ($SampleHashCount -gt 0) {
-                    Write-Verbose "Integrity check will sample $SampleHashCount file(s) for SHA256 verification."
+                $hashCount = $SampleHashCount
+                if ($Verify -eq 'Sample' -and $hashCount -eq 0) { $hashCount = 100 }
+                $fullHash = ($Verify -eq 'Full')
+                if ($fullHash) { Write-Verbose 'Integrity check will hash EVERY file (SHA256).' }
+                elseif ($hashCount -gt 0) {
+                    Write-Verbose "Integrity check will sample $hashCount file(s) for SHA256 verification."
                 }
 
                 $validation = Test-EfcCopyIntegrity `
                     -SourcePath $Source `
                     -DestinationPath $effectiveDestination `
-                    -SampleHashCount $SampleHashCount
+                    -SampleHashCount $hashCount `
+                    -FullHash:$fullHash
 
                 $final.validation.performed         = $true
                 $final.validation.method            = $validation.Method
@@ -398,7 +432,7 @@ function Invoke-EfcJob {
 
                 # Record traceability of how validation was performed.
                 $final.validation | Add-Member -NotePropertyName 'sampleHashCount' `
-                    -NotePropertyValue $SampleHashCount -Force
+                    -NotePropertyValue $hashCount -Force
                 $final.validation | Add-Member -NotePropertyName 'hashSamplesChecked' `
                     -NotePropertyValue $validation.HashSamplesChecked -Force
                 $final.validation | Add-Member -NotePropertyName 'hashMismatches' `
